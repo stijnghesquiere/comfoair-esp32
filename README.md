@@ -66,6 +66,32 @@ comfoair:
 # ...
 ```
 
+## Native controls
+
+Add `controls: {}` under your existing `comfoair:` block to enable the extra Home Assistant entities. Keep your board, CAN pins, node name and sensor configuration when upgrading.
+
+```yaml
+comfoair:
+  id: comfo
+  name: "ComfoAir Q450"
+  controls: {}
+```
+
+| Entity | Options or action |
+| --- | --- |
+| Boost 20m | Start 20 minutes of boost |
+| Airflow mode | Balanced, Supply only, Extract only |
+| Temperature profile | Normal, Cool, Warm |
+| Temperature profile mode | Adaptive, Fixed |
+| Humidity comfort and Humidity protection | Off, Auto only, On |
+| Cool fixed target, Normal fixed target, Warm fixed target | Edit the stored target for each profile |
+
+Supply only and Extract only use the unit's one-hour override timers. Balanced cancels both overrides. The airflow and profile selectors follow the unit's PDOs. The other settings are read at startup, after writes and about every 30 seconds when the command queue is idle. A missing device response leaves the last reported value in place.
+
+The climate card displays the effective target from the unit. When the unit reports Fixed mode, adjusting the climate target edits the active profile's stored target. The three number entities can edit the stored presets in either mode. The number entities start with a range of 18–24 °C in 0.5 °C steps and use the unit's limits when it supplies them. Reconnecting Home Assistant refreshes the number metadata if it connected before those limits arrived.
+
+If you used a separate ESPHome controls package, remove its `packages:` entry when enabling the native controls to avoid duplicate entities. Check automations that reference one of the replaced controls for its entity ID and option values.
+
 
 # Home Assistant Services
 
@@ -106,7 +132,7 @@ In case you need more flexibility you can use the `comfoair_send_hex` service li
 ```
 service: esphome.comfoair_send_hex
 data:
-  hexSequence: "8415070100000000100e000000"
+  hexSequence: "8415070100000000100e000001"
 ```
 ^^ the above is equivalent to ventilation_extract_only (which has an inner timer of 1h)
 

@@ -1,18 +1,28 @@
 import math
+from enum import Enum
+
 import esphome.codegen as cg
 import esphome.cpp_generator as cppg
 import esphome.config_validation as cv
 from esphome import pins
 from esphome.core import ID
 from esphome.util import Registry
-from esphome.const import CONF_ID, CONF_VERSION, CONF_NAME, UNIT_PERCENT, CONF_RX_PIN, CONF_TX_PIN
-from esphome.components import text_sensor, binary_sensor, sensor, climate
-from enum import Enum
+from esphome.const import (
+    CONF_ID,
+    CONF_NAME,
+    CONF_RX_PIN,
+    CONF_TX_PIN,
+    DEVICE_CLASS_TEMPERATURE,
+    ENTITY_CATEGORY_CONFIG,
+    UNIT_CELSIUS,
+)
+from esphome.components import binary_sensor, button, climate, number, select, sensor, text_sensor
 
 DEPENDENCIES = ['climate']
 CONF_GLOBAL_FILTERS = "global_filters"
+CONF_CONTROLS = "controls"
 
-AUTO_LOAD = ["text_sensor", "binary_sensor", "sensor", "climate"]
+AUTO_LOAD = ["text_sensor", "binary_sensor", "sensor", "climate", "button", "number", "select"]
 MULTI_CONF = True
 
 CONF_HUB_ID = 'comfoair'
@@ -21,6 +31,63 @@ empty_sensor_hub_ns = cg.esphome_ns.namespace('comfoair')
 
 Comfoair = empty_sensor_hub_ns.class_('Comfoair', cg.Component)
 ComfoairClimate = empty_sensor_hub_ns.class_('ComfoairClimate', cg.Component)
+ComfoairControls = empty_sensor_hub_ns.class_("ComfoairControls")
+ComfoairBoostButton = empty_sensor_hub_ns.class_("ComfoairBoostButton", button.Button)
+ComfoairSelect = empty_sensor_hub_ns.class_("ComfoairSelect", select.Select)
+ComfoairFixedTarget = empty_sensor_hub_ns.class_("ComfoairFixedTarget", number.Number)
+ComfoairSelection = empty_sensor_hub_ns.enum("ComfoairSelection", is_class=True)
+
+CONTROL_SELECTS = {
+    "airflow_mode": (
+        "Airflow mode", ComfoairSelection.AIRFLOW, ["Balanced", "Supply only", "Extract only"], cv.UNDEFINED
+    ),
+    "temperature_profile": (
+        "Temperature profile", ComfoairSelection.PROFILE, ["Normal", "Cool", "Warm"], cv.UNDEFINED
+    ),
+    "profile_mode": (
+        "Temperature profile mode", ComfoairSelection.PROFILE_MODE, ["Adaptive", "Fixed"], ENTITY_CATEGORY_CONFIG
+    ),
+    "humidity_comfort": (
+        "Humidity comfort", ComfoairSelection.HUMIDITY_COMFORT, ["Off", "Auto only", "On"], ENTITY_CATEGORY_CONFIG
+    ),
+    "humidity_protection": (
+        "Humidity protection", ComfoairSelection.HUMIDITY_PROTECTION, ["Off", "Auto only", "On"], ENTITY_CATEGORY_CONFIG
+    ),
+}
+
+# The order follows ComfoAir PDO 67 so the number editor can address its profile.
+FIXED_TARGETS = {
+    "normal_fixed_target": "Normal fixed target",
+    "cool_fixed_target": "Cool fixed target",
+    "warm_fixed_target": "Warm fixed target",
+}
+
+CONTROLS_SCHEMA = cv.Schema({
+    cv.GenerateID(): cv.declare_id(ComfoairControls),
+    cv.Optional("boost_20min", default="Boost 20m"): cv.maybe_simple_value(
+        button.button_schema(ComfoairBoostButton), key=CONF_NAME
+    ),
+    **{
+        cv.Optional(key, default=name): cv.maybe_simple_value(
+            select.select_schema(ComfoairSelect, entity_category=category), key=CONF_NAME
+        )
+        for key, (name, _, _, category) in CONTROL_SELECTS.items()
+    },
+    **{
+        cv.Optional(key, default=name): cv.maybe_simple_value(
+            number.number_schema(
+                ComfoairFixedTarget,
+                unit_of_measurement=UNIT_CELSIUS,
+                device_class=DEVICE_CLASS_TEMPERATURE,
+                entity_category=ENTITY_CATEGORY_CONFIG,
+            ),
+            key=CONF_NAME,
+        )
+        for key, name in FIXED_TARGETS.items()
+    },
+})
+
+
 class ComfoNumConvs(Enum):
     UINT8 = 0,
     UINT16 = 1,
@@ -175,6 +242,7 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_RX_PIN, default=21): pins.internal_gpio_input_pin_number,
         cv.Optional(CONF_TX_PIN, default=25): pins.internal_gpio_output_pin_number,
         cv.Optional(CONF_GLOBAL_FILTERS): sensor.validate_filters,
+        cv.Optional(CONF_CONTROLS): CONTROLS_SCHEMA,
     })
     .extend(GEN_SENSORS_SCHEMA)
     .extend(GEN_TEXTSENSORS_SCHEMA)
@@ -231,3 +299,20 @@ async def to_code(config):
 
     # Register climate entity with new ESPHome API (must be awaited!)
     await climate.register_climate(var, config)
+
+    if CONF_CONTROLS in config:
+        controls_config = config[CONF_CONTROLS]
+        cg.add_define("USE_COMFOAIR_CONTROLS")
+        controls = cg.new_Pvariable(controls_config[CONF_ID], var)
+        cg.add(var.set_controls(controls))
+        await button.new_button(controls_config["boost_20min"], var)
+
+        for key, (_, kind, options, _) in CONTROL_SELECTS.items():
+            entity = await select.new_select(controls_config[key], controls, kind, options=options)
+            cg.add(controls.set_select(kind, entity))
+
+        for profile, key in enumerate(FIXED_TARGETS):
+            entity = await number.new_number(
+                controls_config[key], controls, profile, min_value=18.0, max_value=24.0, step=0.5
+            )
+            cg.add(controls.set_target(profile, entity))

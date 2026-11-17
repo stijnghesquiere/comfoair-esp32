@@ -1,8 +1,16 @@
 #pragma once
 #include <esp32_can.h>
 
+#include <array>
+#include <deque>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
 #include "esphome/components/api/custom_api_device.h"
 #include "esphome/core/component.h"
+#include "esphome/core/log.h"
 #include "esphome/components/sensor/sensor.h"
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
@@ -11,7 +19,9 @@
 #include "esphome/components/climate/climate_traits.h"
 #include "CanAddress.h"
 #include "commands.h"
-#define amin(a,b) ((a) < (b) ? (a): (b))
+#ifdef USE_COMFOAIR_CONTROLS
+#include "comfoair_controls.h"
+#endif
 
 namespace esphome {
 namespace comfoair {
@@ -29,6 +39,17 @@ class ComfoSensor {
 class Comfoair: public Component, public climate::Climate, public esphome::api::CustomAPIDevice {
 
  public:
+  // A null reply means the request failed or timed out.
+  using RmiCallback = std::function<void(const CAN_FRAME *)>;
+  enum class RmiOrder { NORMAL, REPEAT, FOLLOW_UP };
+  bool queue_rmi(std::vector<uint8_t> data, RmiCallback callback = {}, RmiOrder order = RmiOrder::NORMAL);
+  bool rmi_busy() const { return !this->rmi_queue_.empty(); }
+
+#ifdef USE_COMFOAIR_CONTROLS
+  bool queue_airflow_commands(size_t option);
+  void set_controls(ComfoairControls *controls) { this->controls_ = controls; }
+#endif
+
   void set_rx(int rx) { rx_ = rx; }
   void set_tx(int tx) { tx_ = tx; }
   void register_sensor(sensor::Sensor *obj, std::string key, int PDOID, int conversionType, int divider) {
@@ -62,10 +83,8 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
     */
   void send_command(std::string command) {
     #define CMDIF(name) if (command == #name) { \
-                          std::vector<uint8_t> cmd_data( CMD_ ## name ); \
-                          this->sendVector(&cmd_data); \
-                          delay(1000); \
-                          this->sendVector(&cmd_data); \
+                          this->queue_rmi(CMD_ ## name, {}, RmiOrder::REPEAT); \
+                          return; \
                         } else
     CMDIF(ventilation_level_0)
     CMDIF(ventilation_level_1)
@@ -88,7 +107,8 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
     CMDIF(temp_profile_normal)
     CMDIF(temp_profile_cool)
     CMDIF(temp_profile_warm)
-    ;
+    { ESP_LOGW(TAG, "Unknown command: %s", command.c_str()); }
+    #undef CMDIF
   }
   void sendHex(std::string hexSequenceToSend) {
     std::vector<uint8_t> bytes;
@@ -98,48 +118,14 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
         uint8_t byte = (uint8_t) strtol(byteString.c_str(), NULL, 16);
         bytes.push_back(byte);
     }
-    this->sendRaw(bytes.size(), bytes.data());
+    this->queue_rmi(std::move(bytes));
   }
   void sendVector(std::vector<uint8_t> *data) {
-    this->sendRaw(data->size(), data->data());
+    this->queue_rmi(*data);
   }
-  void sendRaw(uint8_t length, uint8_t *buf){
-     sequence++;
-     sequence = sequence & 0x3;
-     CAN_FRAME message;
-     message.extended = true;
-     message.rtr = 0;
-
-     if (length > 8) {
-         CanAddress addr = CanAddress(0x3a, 0x1, 0, 1, 0, 1, this->sequence);
-         uint8_t dataGrams = length / 7;
-         if (dataGrams * 7 == length)  {
-             dataGrams--;
-         }
-         for (uint8_t i = 0; i < dataGrams; i++) {
-             memset(message.data.byte, 0, 8);
-             message.data.uint8[0] = i;
-             message.length = amin((i*7)+7, length) - i*7 + 1;
-
-             message.id = addr.canID();
-             memcpy(& message.data.uint8[1], &buf[i * 7], message.length - 1);
-             CAN0.sendFrame(message);
-         }
-         // Send last packet
-         memset(message.data.uint8, 0, 8);
-         message.data.uint8[0] = dataGrams | 0x80;
-         message.length = length - dataGrams * 7 + 1;
-         memcpy(& message.data.uint8[1], &buf[dataGrams * 7], length - dataGrams * 7);
-         CAN0.sendFrame(message);
-
-     } else {
-         CanAddress addr = CanAddress(0x3a, 0x1, 0, 0, 0, 1, this->sequence);
-         message.id = addr.canID();
-         message.length = length;
-         memcpy(message.data.uint8, buf, length);
-         CAN0.sendFrame(message);
-
-     }
+  void sendRaw(uint8_t length, uint8_t *buf) {
+    if (length != 0)
+      this->queue_rmi(std::vector<uint8_t>(buf, buf + length));
   }
 
   void setup() override{
@@ -151,6 +137,12 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
      register_service(&Comfoair::req_update_service, "req_update_service", {"PDOID"});
      register_service(&Comfoair::update_next, "update_all", {});
      this->update_next();
+#ifdef USE_COMFOAIR_CONTROLS
+     if (this->controls_ != nullptr) {
+       this->controls_->refresh();
+       this->set_interval(30000, [this]() { this->controls_->refresh(); });
+     }
+#endif
   }
 
   void update_next() {
@@ -185,64 +177,77 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
     CAN0.sendFrame(message);
   }
 
-  void loop(){
-    // ESP_LOGD(TAG, "loop");
-    if (CAN0.read(canMessage)) {
-        uint16_t PDOID = (canMessage.id & 0x01fff000) >> 14;
-        uint8_t *vals = &canMessage.data.uint8[0];
-        
-        auto sensor_it = sensors.find(PDOID);
-        if (sensor_it != sensors.end()) {
-            const auto& el = sensor_it->second;
-            float sensorVal;
+  void loop() override {
+    CAN_FRAME frame;
+    for (unsigned i = 0; i < 16 && CAN0.read(frame); ++i) {
+      if (!frame.extended || frame.rtr)
+        continue;
+      if ((frame.id & 0x1f000000) == 0x1f000000)
+        this->handle_rmi_reply_(frame);
+      else if ((frame.id & 0x1f000000) == 0 && frame.length > 0)
+        this->handle_pdo_(frame);
+    }
+    this->process_rmi_queue_();
+  }
 
-            switch (el.conversion) {
-                case 0: // UINT8
-                    sensorVal = vals[0];
-                    break;
-                case 1: // UINT16
-                    sensorVal = (vals[0] + (vals[1]<<8));
-                    break;
-                case 2: // UINT32
-                    sensorVal = (vals[0] + (vals[1]<<8) + ((vals[2] + (vals[3]<<8))<<16));
-                    break;
-                case 3: // INT16
-                    sensorVal = ((vals[1] < 0x80 ? (vals[0] + (vals[1] << 8)) : - ((vals[0] ^ 0xFF) + ((vals[1] ^ 0xFF) << 8) + 1)));
-                    break;
+  void handle_pdo_(CAN_FRAME &frame) {
+    const uint16_t PDOID = frame.id >> 14;
+    uint8_t *vals = frame.data.uint8;
+#ifdef USE_COMFOAIR_CONTROLS
+    if (this->controls_ != nullptr && (frame.id & 0x3fff) == 0x41)
+      this->controls_->handle_pdo(PDOID, vals[0]);
+#endif
+
+    auto sensor_it = sensors.find(PDOID);
+    if (sensor_it != sensors.end()) {
+        const auto& el = sensor_it->second;
+        float sensorVal;
+
+        switch (el.conversion) {
+            case 0: // UINT8
+                sensorVal = vals[0];
+                break;
+            case 1: // UINT16
+                sensorVal = (vals[0] + (vals[1]<<8));
+                break;
+            case 2: // UINT32
+                sensorVal = (vals[0] + (vals[1]<<8) + ((vals[2] + (vals[3]<<8))<<16));
+                break;
+            case 3: // INT16
+                sensorVal = ((vals[1] < 0x80 ? (vals[0] + (vals[1] << 8)) : - ((vals[0] ^ 0xFF) + ((vals[1] ^ 0xFF) << 8) + 1)));
+                break;
+        }
+        if (el.divider > 1) {
+            sensorVal = sensorVal / el.divider;
+        }
+        // PDO 65 (fan_speed) always returns 0 via RTR at boot; the real
+        // value only arrives as a spontaneous TPDO when the speed changes.
+        // Skip the zero until we've seen at least one non-zero reading so
+        // we don't incorrectly set the climate fan_mode to OFF on restart.
+        const std::string& sKey = PDOsMap.count(PDOID) ? PDOsMap[PDOID] : "";
+        if (sKey == "fan_speed") {
+            if (sensorVal == 0.0f && !fan_speed_initialized_) {
+                ESP_LOGD(TAG, "fan_speed: ignoring boot-time RTR zero (not yet initialized)");
+                return;
             }
-            if (el.divider > 1) {
-                sensorVal = sensorVal / el.divider;
-            }
-            // PDO 65 (fan_speed) always returns 0 via RTR at boot; the real
-            // value only arrives as a spontaneous TPDO when the speed changes.
-            // Skip the zero until we've seen at least one non-zero reading so
-            // we don't incorrectly set the climate fan_mode to OFF on restart.
-            const std::string& sKey = PDOsMap.count(PDOID) ? PDOsMap[PDOID] : "";
-            if (sKey == "fan_speed") {
-                if (sensorVal == 0.0f && !fan_speed_initialized_) {
-                    ESP_LOGD(TAG, "fan_speed: ignoring boot-time RTR zero (not yet initialized)");
-                    return;
-                }
-                if (sensorVal > 0.0f) fan_speed_initialized_ = true;
-            }
-            el.sensor->publish_state(sensorVal);
-            maybeUpdateClimate(PDOID, sensorVal);
+            if (sensorVal > 0.0f) fan_speed_initialized_ = true;
+        }
+        el.sensor->publish_state(sensorVal);
+        maybeUpdateClimate(PDOID, sensorVal);
+    } else {
+        auto text_it = textSensors.find(PDOID);
+        if (text_it != textSensors.end()) {
+            const auto& el = text_it->second;
+            el.sensor->publish_state(el.conversion(vals));
+            maybeUpdateClimate(PDOID, el.conversion(vals));
         } else {
-            auto text_it = textSensors.find(PDOID);
-            if (text_it != textSensors.end()) {
-                const auto& el = text_it->second;
+            auto binary_it = binarySensors.find(PDOID);
+            if (binary_it != binarySensors.end()) {
+                const auto& el = binary_it->second;
                 el.sensor->publish_state(el.conversion(vals));
-                maybeUpdateClimate(PDOID, el.conversion(vals));
-            } else {
-                auto binary_it = binarySensors.find(PDOID);
-                if (binary_it != binarySensors.end()) {
-                    const auto& el = binary_it->second;
-                    el.sensor->publish_state(el.conversion(vals));
-                }
             }
         }
     }
-
   }
 
   void dump_config(){
@@ -299,6 +304,10 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
     traits.set_visual_min_temperature(10);
     traits.set_visual_max_temperature(35);
     traits.set_visual_temperature_step(1);
+#ifdef USE_COMFOAIR_CONTROLS
+    if (this->controls_ != nullptr)
+      traits.set_visual_temperature_step(0.5f);
+#endif
     traits.set_supported_fan_modes({
       climate::CLIMATE_FAN_AUTO,
       climate::CLIMATE_FAN_LOW,
@@ -343,10 +352,32 @@ class Comfoair: public Component, public climate::Climate, public esphome::api::
         }
 
     }
+#ifdef USE_COMFOAIR_CONTROLS
+    if (this->controls_ != nullptr && instruction.get_target_temperature().has_value())
+      this->controls_->set_climate_target(*instruction.get_target_temperature(), instruction.get_mode());
+#endif
   }
 
  private:
-  CAN_FRAME canMessage;
+  struct RmiRequest {
+    std::vector<uint8_t> data;
+    RmiCallback callback;
+    bool repeat;
+  };
+  enum class RmiPhase { READY, WAITING_REPEAT, WAITING_REPLY };
+
+  bool transmit_rmi_(const std::vector<uint8_t> &data);
+  void process_rmi_queue_();
+  void handle_rmi_reply_(const CAN_FRAME &frame);
+  void finish_rmi_(const CAN_FRAME *reply);
+
+  std::deque<RmiRequest> rmi_queue_;
+  RmiPhase rmi_phase_{RmiPhase::READY};
+  std::array<uint32_t, 4> rmi_sent_at_{};
+  uint8_t rmi_used_sequences_{0};
+#ifdef USE_COMFOAIR_CONTROLS
+  ComfoairControls *controls_{nullptr};
+#endif
 
  protected:
   int rx_{-1};
