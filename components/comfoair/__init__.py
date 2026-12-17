@@ -16,7 +16,7 @@ from esphome.const import (
     ENTITY_CATEGORY_CONFIG,
     UNIT_CELSIUS,
 )
-from esphome.components import binary_sensor, button, climate, number, select, sensor, text_sensor
+from esphome.components import binary_sensor, button, climate, esp32, number, select, sensor, text_sensor
 
 DEPENDENCIES = ['climate']
 CONF_GLOBAL_FILTERS = "global_filters"
@@ -253,6 +253,7 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    esp32.include_builtin_idf_component("esp_driver_twai")
     cg.add_library("can_common", None, "https://github.com/collin80/can_common.git#8585f9dc807ebbeedeb509d74159f40f538d2d65")
     # TechOverflow fork supports ESP-IDF 5.5+ and declares its can_common dependency.
     cg.add_library("esp32_can", None, "https://github.com/TechOverflow/esp32_can.git#695ad3b38d6b9ef4b047d92d6cc7dbdcccea9f76")
